@@ -26,11 +26,13 @@ import html
 import json
 import logging
 import os
+import ssl
 import uuid
 from datetime import datetime, timedelta
 from urllib.parse import urlencode
 
 import aiohttp
+import certifi
 from aiogram import Bot, Dispatcher, F
 from aiogram.filters import Command, CommandStart
 from aiogram.types import (CallbackQuery, InlineKeyboardButton, InlineKeyboardMarkup, KeyboardButton,
@@ -236,7 +238,8 @@ async def publish_busy():
     url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/busy.json"
     headers = {"Authorization": f"Bearer {GITHUB_TOKEN}", "Accept": "application/vnd.github+json"}
     try:
-        async with aiohttp.ClientSession(headers=headers) as s:
+        ctx = ssl.create_default_context(cafile=certifi.where())   # сертификаты для Python на Mac
+        async with aiohttp.ClientSession(headers=headers, connector=aiohttp.TCPConnector(ssl=ctx)) as s:
             async with s.get(url) as r:
                 sha = (await r.json()).get("sha") if r.status == 200 else None
             payload = {"message": "Обновить график и занятые окошки",
@@ -286,7 +289,8 @@ def booking_text(b: dict, title: str) -> str:
     lines += [f"💅 {e(i)}" for i in b.get("items", []) if not i.startswith("Атмосфера")]
     if b.get("mood") in MOODS:
         lines.append(f"Атмосфера: {MOODS[b['mood']]}")
-    lines.append(f"Итого: <b>{e(b.get('total_text', ''))}</b>")
+    if b.get("total_text"):
+        lines.append(f"Итого: <b>{e(b['total_text'])}</b>")
     lines.append(f"Комментарий: {e(b.get('comment') or '—')}")
     lines.append(f"Статус: {status}\n")
     lines.append(f'<a href="tg://user?id={b["user_id"]}">✉️ Написать клиенту</a>')
@@ -312,7 +316,8 @@ def my_kb(b: dict) -> InlineKeyboardMarkup:
 def my_text(b: dict) -> str:
     status = "✅ подтверждена мастером" if b.get("status") == "confirmed" else "⏳ ждёт подтверждения мастера"
     items = "\n".join(f"• {i}" for i in b.get("items", []))
-    return f"🗓 {b['when']}\n{items}\nИтого: {b.get('total_text', '')}\n{status}"
+    total = f"Итого: {b['total_text']}\n" if b.get("total_text") else ""
+    return f"🗓 {b['when']}\n{items}\n{total}{status}"
 
 
 async def notify_team(text: str, roles=("admin", "master"), **kwargs):
