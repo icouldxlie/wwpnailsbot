@@ -304,11 +304,12 @@ const MASTER_NAME = "Вера";
 const PRICES = { mono:2222, design:222, L:2999, XL:3333 };
 const HOURS = ["10:00","20:00"];      // обычный рабочий день
 const PROCEDURE_HOURS = 2;             // сколько длится маникюр (часов)
-const DAYS_AHEAD = 45;                 // на сколько дней вперёд показывать запись
+const DAYS_AHEAD = 90;                 // на сколько дней вперёд показывать запись
 const DAYS_OFF = [];                   // постоянные выходные: 0 = вс, 1 = пн … 6 = сб
 const ONLY_SCHEDULE = true;            // true — записываем только в дни из графика ниже
 // График по датам. Если на месяц задан график — в этом месяце работаем ТОЛЬКО в эти дни.
-const SCHEDULE = {
+// График ниже — запасной: настоящий график присылает бот (команды /day и /dayoff в боте команды)
+let SCHEDULE = {
   "2026-12-02": ["12:00","20:00"],
   "2026-12-05": ["10:00","20:00"],
   "2026-12-06": ["10:00","20:00"],
@@ -411,17 +412,35 @@ function furBall(id,size,colors,seed){
 const tg = window.Telegram && window.Telegram.WebApp;
 const inTg = !!(tg && tg.platform && tg.platform !== 'unknown');   // при запуске с кнопки клавиатуры initData пустой
 const fmt = n => n.toLocaleString('ru-RU').replace(/[\u00a0,]/g,' ') + ' ₽';
-const BUSY = new Set((new URLSearchParams(location.search).get('busy') || '').split(',').filter(Boolean));
-// Живой список занятых окошек: бот обновляет busy.json на GitHub после каждой записи
+// График и занятые окошки приходят от бота: в ссылке (s, busy, u) и в busy.json на GitHub.
+// Берём то, что свежее.
+const QS = new URLSearchParams(location.search);
+let BUSY = new Set((QS.get('busy') || '').split(',').filter(Boolean));
+let DATA_TS = QS.get('u') || '';
+function parseSchedule(str){
+  const out = {};
+  (str || '').split(',').forEach(p => {
+    const m = p.match(/^(\d{4}-\d{2}-\d{2})_(\d{2}:\d{2})-(\d{2}:\d{2})$/);
+    if (m) out[m[1]] = [m[2], m[3]];
+  });
+  return out;
+}
+if (QS.has('s')) SCHEDULE = parseSchedule(QS.get('s'));
 const BUSY_URL = 'https://api.github.com/repos/icouldxlie/wwpnailsbot/contents/busy.json';
-let LIVE = null;
 function refreshBusy(){
   return fetch(BUSY_URL + '?t=' + Date.now(), { headers:{ Accept:'application/vnd.github.raw+json' }, cache:'no-store' })
     .then(r => r.ok ? r.json() : null)
-    .then(j => { if (j && Array.isArray(j.busy)) LIVE = new Set(j.busy); })
+    .then(j => {
+      if (!j || !Array.isArray(j.busy) || !j.updated) return;
+      const ts = String(j.updated).replace(/\D/g, '').slice(0, 14);
+      if (ts <= DATA_TS) return;                       // в ссылке данные свежее
+      DATA_TS = ts;
+      BUSY = new Set(j.busy);
+      if (j.schedule && typeof j.schedule === 'object') SCHEDULE = j.schedule;
+    })
     .catch(() => {});
 }
-const isBusy = key => LIVE ? LIVE.has(key) : BUSY.has(key);
+const isBusy = key => BUSY.has(key);
 refreshBusy();
 const state = { type:null, design:false, size:null, mood:null, topic:null, date:null, time:null, screen:'home', history:[] };
 const WD = ['вс','пн','вт','ср','чт','пт','сб'];
@@ -502,11 +521,11 @@ function topicDetails(){
 }
 
 /* ---- дата и время ---- */
-const SCHEDULED_MONTHS = new Set(Object.keys(SCHEDULE).map(k => k.slice(0,7)));
+const scheduledMonths = () => new Set(Object.keys(SCHEDULE).map(k => k.slice(0,7)));
 function hoursFor(ds){
   if (SCHEDULE[ds]) return SCHEDULE[ds];
   if (ONLY_SCHEDULE) return null;                                    // запись только по графику
-  if (SCHEDULED_MONTHS.has(ds.slice(0,7))) return null;            // в месяце с графиком — только по графику
+  if (scheduledMonths().has(ds.slice(0,7))) return null;            // в месяце с графиком — только по графику
   if (DAYS_OFF.indexOf(new Date(ds + 'T12:00:00').getDay()) >= 0) return null;
   return HOURS;
 }
@@ -528,7 +547,7 @@ function openWhen(){
 function buildDays(){
   const box = document.getElementById('days'); let html = ''; let first = null;
   const d0 = new Date(); d0.setHours(0,0,0,0);
-  const lastMonth = [...SCHEDULED_MONTHS].sort().pop();               // запись открыта до конца последнего месяца с графиком
+  const lastMonth = [...scheduledMonths()].sort().pop();               // запись открыта до конца последнего месяца с графиком
   for (let i = 0; i < DAYS_AHEAD; i++){
     const d = new Date(d0); d.setDate(d0.getDate() + i);
     const ds = iso(d);
