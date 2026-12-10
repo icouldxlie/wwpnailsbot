@@ -1,16 +1,24 @@
 """
 WWP nail studio — два Telegram-бота в одной программе.
 
-@wwpnailsbot        — для клиентов: /start → «💅 Открыть приложение» → запись.
-@wwpnails_admin_bot — для команды: сюда приходят уведомления о записях.
-                      Две роли: 💅 мастер и 🛡 админ. Первый, кто нажмёт /start, — админ;
-                      остальные выбирают роль, админ одобряет.
-  /bookings                 — ближайшие записи (мастер и админ)
-  /free 2026-12-02 12:00    — освободить окошко (мастер и админ)
-  /team                     — команда: сменить роль, убрать (только админ)
+@wwpnailsbot (клиенты)
+  «💅 Открыть приложение» — запись; «📋 Мои записи» — посмотреть, отменить, перенести.
+  Напоминания приходят за день и за 2 часа до визита.
 
-Занятые окошки бот публикует в файл busy.json на GitHub — приложение читает его
-при каждом открытии, поэтому все клиенты сразу видят, какое время уже занято.
+@wwpnails_admin_bot (команда: 💅 мастер / 🛡 админ)
+  Новые записи приходят с кнопками ✅ Подтвердить / ❌ Отклонить. Каждый день в 9:00 — сводка.
+  /today                         — записи на сегодня
+  /bookings                      — все ближайшие записи
+  /schedule                      — рабочий график
+  /day 2026-12-28 10:00-18:00    — добавить рабочий день (или поменять часы)
+  /dayoff 2026-12-28             — сделать день выходным
+  /block 2026-12-12 14:00        — закрыть окошко (например, личные дела)
+  /unblock 2026-12-12 14:00      — открыть окошко обратно
+  /free 2026-12-12 14:00         — удалить запись в это время
+  /team                          — команда: роли и доступ (только админ)
+
+График и занятые окошки бот публикует в busy.json на GitHub и передаёт в ссылке
+на приложение — поэтому клиенты всегда видят актуальное свободное время.
 """
 import asyncio
 import base64
@@ -18,7 +26,9 @@ import html
 import json
 import logging
 import os
-from datetime import datetime
+import uuid
+from datetime import datetime, timedelta
+from urllib.parse import urlencode
 
 import aiohttp
 from aiogram import Bot, Dispatcher, F
@@ -30,13 +40,32 @@ from dotenv import load_dotenv
 HERE = os.path.dirname(os.path.abspath(__file__))
 ENV_PATH = os.path.join(HERE, ".env")
 BOOKINGS_PATH = os.path.join(HERE, "bookings.json")
+SCHEDULE_PATH = os.path.join(HERE, "schedule.json")
+STATE_PATH = os.path.join(HERE, "state.json")
+TEAM_PATH = os.path.join(HERE, "team.json")
 load_dotenv(ENV_PATH)
 
 GITHUB_REPO = "icouldxlie/wwpnailsbot"
 WEBAPP_URL = os.environ.get("WEBAPP_URL", "https://icouldxlie.github.io/wwpnailsbot/")
 MASTER_NAME = os.environ.get("MASTER_NAME", "Вера")
+PROCEDURE_HOURS = 2          # сколько длится маникюр
+DIGEST_HOUR = 9              # во сколько присылать утреннюю сводку
+DEFAULT_SCHEDULE = {         # график на декабрь (дальше меняется командами /day и /dayoff)
+    "2026-12-02": ["12:00", "20:00"], "2026-12-05": ["10:00", "20:00"], "2026-12-06": ["10:00", "20:00"],
+    "2026-12-08": ["12:00", "20:00"], "2026-12-11": ["12:00", "20:00"], "2026-12-12": ["10:00", "18:00"],
+    "2026-12-16": ["12:00", "20:00"], "2026-12-17": ["12:00", "20:00"], "2026-12-20": ["10:00", "18:00"],
+    "2026-12-23": ["16:00", "21:00"],
+}
+ROLES = {"admin": "🛡 Админ", "master": "💅 Мастер"}
+MOODS = {"silence": "☁️ хочет посидеть в тишине", "talk": "🌸 хочет поговорить с мастером"}
+WD = ["пн", "вт", "ср", "чт", "пт", "сб", "вс"]
+MON = ["января", "февраля", "марта", "апреля", "мая", "июня", "июля", "августа",
+       "сентября", "октября", "ноября", "декабря"]
+MY_BUTTON = "📋 Мои записи"
+e = html.escape
 
 
+# ---------- настройки и файлы ----------
 def save_env(key: str, value: str):
     """Записывает или заменяет строку KEY=value в .env."""
     try:
@@ -57,27 +86,35 @@ def ask(key: str, prompt: str) -> str:
     return value
 
 
+def read_json(path, default):
+    try:
+        with open(path, encoding="utf-8") as f:
+            return json.load(f)
+    except (FileNotFoundError, json.JSONDecodeError):
+        return default
+
+
+def write_json(path, data):
+    with open(path, "w", encoding="utf-8") as f:
+        json.dump(data, f, ensure_ascii=False, indent=1)
+
+
 BOT_TOKEN = ask("BOT_TOKEN", "1/3 Вставьте токен бота @wwpnailsbot и нажмите Enter: ")
 ADMIN_BOT_TOKEN = ask("ADMIN_BOT_TOKEN", "2/3 Вставьте токен бота уведомлений @wwpnails_admin_bot и нажмите Enter: ")
 GITHUB_TOKEN = ask("GITHUB_TOKEN", "3/3 Вставьте ключ GitHub (github_pat_...) и нажмите Enter: ")
-TEAM_PATH = os.path.join(HERE, "team.json")
-ROLES = {"admin": "🛡 Админ", "master": "💅 Мастер"}
 
 
 def load_team() -> dict:
     """Команда студии: {telegram_id: "admin" | "master"}."""
-    try:
-        with open(TEAM_PATH, encoding="utf-8") as f:
-            return {int(k): v for k, v in json.load(f).items()}
-    except (FileNotFoundError, json.JSONDecodeError):
-        # переход со старой версии: все, кто раньше получал записи, становятся админами
-        old = (os.environ.get("ADMIN_IDS", "") + "," + os.environ.get("ADMIN_ID", "")).split(",")
-        return {int(x): "admin" for x in old if x.strip().isdigit()}
+    data = read_json(TEAM_PATH, None)
+    if data is not None:
+        return {int(k): v for k, v in data.items()}
+    old = (os.environ.get("ADMIN_IDS", "") + "," + os.environ.get("ADMIN_ID", "")).split(",")
+    return {int(x): "admin" for x in old if x.strip().isdigit()}
 
 
 def save_team():
-    with open(TEAM_PATH, "w", encoding="utf-8") as f:
-        json.dump({str(k): v for k, v in TEAM.items()}, f, ensure_ascii=False, indent=1)
+    write_json(TEAM_PATH, {str(k): v for k, v in TEAM.items()})
 
 
 TEAM = load_team()
@@ -85,75 +122,216 @@ save_team()
 
 logging.basicConfig(level=logging.INFO)
 bot = Bot(BOT_TOKEN)              # клиентский бот
-admin_bot = Bot(ADMIN_BOT_TOKEN)  # бот уведомлений для мастера
+admin_bot = Bot(ADMIN_BOT_TOKEN)  # бот команды
 dp = Dispatcher()
 admin_dp = Dispatcher()
 
-MOODS = {"silence": "☁️ хочет посидеть в тишине", "talk": "🌸 хочет поговорить с мастером"}
+
+# ---------- график ----------
+def load_schedule() -> dict:
+    s = read_json(SCHEDULE_PATH, None)
+    if s is None:
+        s = {"days": dict(DEFAULT_SCHEDULE), "blocked": []}
+        write_json(SCHEDULE_PATH, s)
+    return s
+
+
+def to_min(t: str) -> int:
+    return int(t[:2]) * 60 + int(t[3:5])
+
+
+def hm(m: int) -> str:
+    return f"{m // 60:02d}:{m % 60:02d}"
+
+
+def parse_slot(slot: str) -> datetime:
+    return datetime.strptime(slot, "%Y-%m-%dT%H:%M")
+
+
+def day_starts(ds: str) -> list:
+    h = load_schedule()["days"].get(ds)
+    if not h:
+        return []
+    out, m = [], to_min(h[0])
+    while m + PROCEDURE_HOURS * 60 <= to_min(h[1]):
+        out.append(hm(m))
+        m += PROCEDURE_HOURS * 60
+    return out
+
+
+def label(slot: str) -> str:
+    d = parse_slot(slot)
+    end = hm(d.hour * 60 + d.minute + PROCEDURE_HOURS * 60)
+    return f"{WD[d.weekday()]}, {d.day} {MON[d.month - 1]} · {slot[11:]}–{end}"
+
+
+def day_label(ds: str) -> str:
+    d = datetime.strptime(ds, "%Y-%m-%d")
+    return f"{WD[d.weekday()]}, {d.day} {MON[d.month - 1]}"
 
 
 # ---------- записи ----------
 def load_bookings() -> list:
-    try:
-        with open(BOOKINGS_PATH, encoding="utf-8") as f:
-            return json.load(f)
-    except (FileNotFoundError, json.JSONDecodeError):
-        return []
+    return read_json(BOOKINGS_PATH, [])
 
 
 def save_bookings(items: list):
-    with open(BOOKINGS_PATH, "w", encoding="utf-8") as f:
-        json.dump(items, f, ensure_ascii=False, indent=1)
+    write_json(BOOKINGS_PATH, items)
 
 
-def upcoming() -> list:
+def find_booking(bid: str):
+    return next((b for b in load_bookings() if b.get("id") == bid), None)
+
+
+def update_booking(bid: str, **changes):
+    items = load_bookings()
+    for b in items:
+        if b.get("id") == bid:
+            b.update(changes)
+    save_bookings(items)
+
+
+def remove_booking(bid: str):
+    save_bookings([b for b in load_bookings() if b.get("id") != bid])
+
+
+def upcoming(user_id=None) -> list:
     now = datetime.now().strftime("%Y-%m-%dT%H:%M")
-    return sorted((b for b in load_bookings() if b["slot"] >= now), key=lambda b: b["slot"])
+    items = [b for b in load_bookings() if b["slot"] >= now and (user_id is None or b.get("user_id") == user_id)]
+    return sorted(items, key=lambda b: b["slot"])
+
+
+def busy_slots(exclude_id=None) -> set:
+    taken = {b["slot"] for b in upcoming() if b.get("id") != exclude_id}
+    return taken | set(load_schedule()["blocked"])
+
+
+def free_starts(ds: str, exclude_id=None) -> list:
+    busy, soon = busy_slots(exclude_id), datetime.now() + timedelta(hours=1)
+    return [t for t in day_starts(ds) if f"{ds}T{t}" not in busy and parse_slot(f"{ds}T{t}") > soon]
+
+
+def free_days(exclude_id=None) -> list:
+    today = datetime.now().strftime("%Y-%m-%d")
+    return [d for d in sorted(load_schedule()["days"]) if d >= today and free_starts(d, exclude_id)]
+
+
+def reminder_flags(slot: str) -> dict:
+    """Если до визита уже меньше суток / 2 часов — соответствующее напоминание не нужно."""
+    left = parse_slot(slot) - datetime.now()
+    return {"r24": left < timedelta(hours=26), "r2": left < timedelta(hours=3)}
+
+
+# ---------- публикация графика для приложения ----------
+def public_state() -> dict:
+    today = datetime.now().strftime("%Y-%m-%d")
+    days = {d: h for d, h in load_schedule()["days"].items() if d >= today}
+    return {"busy": sorted(busy_slots()), "schedule": days}
 
 
 async def publish_busy():
-    """Записывает занятые окошки в busy.json на GitHub, чтобы их видели все клиенты."""
-    busy = [b["slot"] for b in upcoming()]
-    body = json.dumps({"busy": busy, "updated": datetime.now().isoformat(timespec="seconds")}, ensure_ascii=False)
+    """Записывает график и занятые окошки в busy.json на GitHub, чтобы их видели все клиенты."""
+    st = public_state()
+    body = json.dumps({**st, "updated": datetime.now().isoformat(timespec="seconds")}, ensure_ascii=False)
     url = f"https://api.github.com/repos/{GITHUB_REPO}/contents/busy.json"
     headers = {"Authorization": f"Bearer {GITHUB_TOKEN}", "Accept": "application/vnd.github+json"}
     try:
         async with aiohttp.ClientSession(headers=headers) as s:
             async with s.get(url) as r:
                 sha = (await r.json()).get("sha") if r.status == 200 else None
-            payload = {"message": "Обновить занятые окошки", "content": base64.b64encode(body.encode()).decode()}
+            payload = {"message": "Обновить график и занятые окошки",
+                       "content": base64.b64encode(body.encode()).decode()}
             if sha:
                 payload["sha"] = sha
             async with s.put(url, json=payload) as r:
                 if r.status not in (200, 201):
                     logging.warning("GitHub: не удалось обновить busy.json (%s): %s", r.status, await r.text())
                 else:
-                    logging.info("busy.json обновлён: %s", busy)
-    except Exception as e:  # noqa: BLE001 — запись не должна падать из-за GitHub
-        logging.warning("GitHub недоступен: %s", e)
+                    logging.info("busy.json обновлён")
+    except Exception as ex:  # noqa: BLE001 — запись не должна падать из-за GitHub
+        logging.warning("GitHub недоступен: %s", ex)
 
 
 def app_keyboard() -> ReplyKeyboardMarkup:
-    # Занятые окошки передаются и в ссылке (на случай, если GitHub недоступен).
+    # Ссылка несёт актуальный график и занятые окошки (на случай, если GitHub недоступен).
     # Именно reply-кнопка: только с неё приложение может вернуть заявку боту (sendData).
-    busy = ",".join(b["slot"] for b in upcoming())
-    url = WEBAPP_URL + (("?busy=" + busy) if busy else "")
+    st = public_state()
+    params = {"s": ",".join(f"{d}_{h[0]}-{h[1]}" for d, h in sorted(st["schedule"].items())),
+              "u": datetime.now().strftime("%Y%m%d%H%M%S")}   # когда данные в ссылке были свежими
+    if st["busy"]:
+        params["busy"] = ",".join(st["busy"])
+    url = WEBAPP_URL + "?" + urlencode(params, safe=",:_-")
     return ReplyKeyboardMarkup(
-        keyboard=[[KeyboardButton(text="💅 Открыть приложение", web_app=WebAppInfo(url=url))]],
+        keyboard=[[KeyboardButton(text="💅 Открыть приложение", web_app=WebAppInfo(url=url))],
+                  [KeyboardButton(text=MY_BUTTON)]],
         resize_keyboard=True,
     )
 
 
-async def notify_master(text: str, roles=("admin", "master"), **kwargs):
+# ---------- тексты и кнопки ----------
+def client_line(b: dict) -> str:
+    who = b.get("who", "")
+    if who.startswith("@"):
+        return e(who)
+    return f'<a href="tg://user?id={b["user_id"]}">{e(who)}</a> (без юзернейма)'
+
+
+def booking_text(b: dict, title: str) -> str:
+    day, _, hours = b["when"].partition(" · ")
+    status = "✅ подтверждена" if b.get("status") == "confirmed" else "⏳ ждёт подтверждения"
+    lines = [f"{title}\n",
+             f"📅 Дата: <b>{e(day)}</b>",
+             f"🕐 Время: <b>{e(hours)}</b>",
+             f"👤 Клиент: {client_line(b)}\n"]
+    lines += [f"💅 {e(i)}" for i in b.get("items", []) if not i.startswith("Атмосфера")]
+    if b.get("mood") in MOODS:
+        lines.append(f"Атмосфера: {MOODS[b['mood']]}")
+    lines.append(f"Итого: <b>{e(b.get('total_text', ''))}</b>")
+    lines.append(f"Комментарий: {e(b.get('comment') or '—')}")
+    lines.append(f"Статус: {status}\n")
+    lines.append(f'<a href="tg://user?id={b["user_id"]}">✉️ Написать клиенту</a>')
+    return "\n".join(lines)
+
+
+def team_kb(b: dict) -> InlineKeyboardMarkup:
+    if b.get("status") == "confirmed":
+        row = [InlineKeyboardButton(text="❌ Отменить запись", callback_data=f"tm:cancel:{b['id']}")]
+    else:
+        row = [InlineKeyboardButton(text="✅ Подтвердить", callback_data=f"tm:ok:{b['id']}"),
+               InlineKeyboardButton(text="❌ Отклонить", callback_data=f"tm:no:{b['id']}")]
+    return InlineKeyboardMarkup(inline_keyboard=[row])
+
+
+def my_kb(b: dict) -> InlineKeyboardMarkup:
+    return InlineKeyboardMarkup(inline_keyboard=[[
+        InlineKeyboardButton(text="🔁 Перенести", callback_data=f"my:move:{b['id']}"),
+        InlineKeyboardButton(text="❌ Отменить", callback_data=f"my:cancel:{b['id']}"),
+    ]])
+
+
+def my_text(b: dict) -> str:
+    status = "✅ подтверждена мастером" if b.get("status") == "confirmed" else "⏳ ждёт подтверждения мастера"
+    items = "\n".join(f"• {i}" for i in b.get("items", []))
+    return f"🗓 {b['when']}\n{items}\nИтого: {b.get('total_text', '')}\n{status}"
+
+
+async def notify_team(text: str, roles=("admin", "master"), **kwargs):
     """Отправляет сообщение команде (по умолчанию — и мастерам, и админам)."""
     targets = [uid for uid, r in TEAM.items() if r in roles]
     if not targets:
-        logging.warning("В боте уведомлений ещё никого нет — нажмите там /start.")
+        logging.warning("В боте команды ещё никого нет — нажмите там /start.")
     for uid in targets:
         try:
             await admin_bot.send_message(uid, text, parse_mode="HTML", **kwargs)
-        except Exception as e:  # noqa: BLE001
-            logging.warning("Не удалось отправить сообщение %s: %s", uid, e)
+        except Exception as ex:  # noqa: BLE001
+            logging.warning("Не удалось отправить сообщение %s: %s", uid, ex)
+
+
+async def tell_client(user_id: int, text: str, **kwargs):
+    try:
+        await bot.send_message(user_id, text, **kwargs)
+    except Exception as ex:  # noqa: BLE001
+        logging.warning("Не удалось написать клиенту %s: %s", user_id, ex)
 
 
 # ---------- клиентский бот ----------
@@ -164,7 +342,8 @@ async def start(message: Message):
         f"Здесь можно записаться к мастеру {MASTER_NAME} на маникюр 💅\n"
         "А во время процедуры — расклад Таро или разбор матрицы судьбы, "
         "натальной карты, чакр в подарок 🔮\n\n"
-        "Нажмите кнопку внизу, чтобы открыть приложение 👇",
+        "💅 Открыть приложение — записаться\n"
+        f"{MY_BUTTON} — посмотреть, перенести или отменить запись",
         reply_markup=app_keyboard(),
     )
 
@@ -174,56 +353,131 @@ async def on_order(message: Message):
     try:
         data = json.loads(message.web_app_data.data)
         slot = data["slot"]
-        datetime.strptime(slot, "%Y-%m-%dT%H:%M")
+        parse_slot(slot)
     except (json.JSONDecodeError, KeyError, ValueError):
         await message.answer("Не получилось прочитать заявку, попробуйте ещё раз 🙏", reply_markup=app_keyboard())
         return
 
-    bookings = load_bookings()
-    if any(b["slot"] == slot for b in bookings):
+    ds, t = slot.split("T")
+    if t not in free_starts(ds):
         await message.answer(
-            "Ой, это время только что заняли 😔 Откройте приложение и выберите другое окошко.",
+            "Ой, это время уже занято или недоступно 😔 Откройте приложение и выберите другое окошко.",
             reply_markup=app_keyboard(),
         )
         return
 
     u = message.from_user
-    who = f"@{u.username}" if u.username else u.full_name
-    items = "\n".join(f"• {i}" for i in data.get("items", []))
     total = data.get("total")
-    total_text = f"{total:,} ₽".replace(",", " ") if total else "уточнит мастер"
-    when = data.get("when", slot)
-    comment = data.get("comment") or "—"
-
-    bookings.append({"slot": slot, "when": when, "user_id": u.id, "who": who, "items": data.get("items", [])})
-    save_bookings(bookings)
+    b = {
+        "id": uuid.uuid4().hex[:8],
+        "slot": slot,
+        "when": label(slot),
+        "user_id": u.id,
+        "who": f"@{u.username}" if u.username else u.full_name,
+        "items": data.get("items", []),
+        "mood": data.get("mood"),
+        "total_text": f"{total:,} ₽".replace(",", " ") if total else "уточнит мастер",
+        "comment": (data.get("comment") or "")[:500],
+        "status": "pending",
+        "created": datetime.now().isoformat(timespec="seconds"),
+        **reminder_flags(slot),
+    }
+    save_bookings(load_bookings() + [b])
 
     await message.answer(
-        f"Готово! Вы записаны 🤍\n\n🗓 {when}\n{items}\n\nИтого: {total_text}\n\n"
-        "Мастер напишет вам, чтобы подтвердить запись.",
+        "Заявка отправлена мастеру 🤍\n\n" + my_text(b) +
+        "\n\nКак только мастер подтвердит запись, я сразу напишу. "
+        f"Перенести или отменить можно в «{MY_BUTTON}».",
         reply_markup=app_keyboard(),
     )
-
-    mood = MOODS.get(data.get("mood"), "")
-    day, _, hours = when.partition(" · ")
-    e = html.escape
-    client = (f"@{e(u.username)} ({e(u.full_name)})" if u.username
-              else f'<a href="tg://user?id={u.id}">{e(u.full_name)}</a> (без юзернейма)')
-    await notify_master(
-        "🆕 <b>Новая запись</b>\n\n"
-        f"📅 Дата: <b>{e(day)}</b>\n"
-        f"🕐 Время: <b>{e(hours or slot[11:])}</b>\n"
-        f"👤 Клиент: {client}\n\n"
-        + "\n".join(f"💅 {e(i)}" for i in data.get("items", []) if not i.startswith("Атмосфера")) + "\n"
-        + (f"Атмосфера: {mood}\n" if mood else "")
-        + f"Итого: <b>{total_text}</b>\n"
-        f"Комментарий: {e(comment)}\n\n"
-        f'<a href="tg://user?id={u.id}">✉️ Написать клиенту</a>'
-    )
+    await notify_team(booking_text(b, "🆕 <b>Новая запись</b>"), reply_markup=team_kb(b))
     await publish_busy()
 
 
-# ---------- бот уведомлений (для команды) ----------
+@dp.message(Command("my"))
+@dp.message(F.text == MY_BUTTON)
+async def my_bookings(message: Message):
+    items = upcoming(message.from_user.id)
+    if not items:
+        await message.answer("У вас пока нет записей. Нажмите «💅 Открыть приложение», чтобы записаться 🤍",
+                             reply_markup=app_keyboard())
+        return
+    await message.answer("Ваши записи:", reply_markup=app_keyboard())
+    for b in items:
+        await message.answer(my_text(b), reply_markup=my_kb(b))
+
+
+def own_booking(call: CallbackQuery, bid: str):
+    b = find_booking(bid)
+    return b if b and b.get("user_id") == call.from_user.id else None
+
+
+@dp.callback_query(F.data.startswith("my:"))
+async def on_my(call: CallbackQuery):
+    _, action, bid = call.data.split(":", 2)
+    b = own_booking(call, bid)
+    if not b:
+        await call.answer("Эта запись уже не активна", show_alert=True)
+        return
+    if action == "cancel":
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Да, отменить", callback_data=f"my:cancelok:{bid}"),
+            InlineKeyboardButton(text="Нет", callback_data=f"my:back:{bid}"),
+        ]])
+        await call.message.edit_text(my_text(b) + "\n\nТочно отменить запись?", reply_markup=kb)
+    elif action == "cancelok":
+        remove_booking(bid)
+        await call.message.edit_text(f"Запись на {b['when']} отменена.\nБудем рады видеть вас в другой раз 🤍")
+        await notify_team(booking_text(b, "❌ <b>Клиент отменил запись</b>") + "\n\nОкошко снова свободно.")
+        await publish_busy()
+    elif action == "back":
+        await call.message.edit_text(my_text(b), reply_markup=my_kb(b))
+    elif action == "move":
+        days = free_days(exclude_id=bid)[:12]
+        if not days:
+            await call.answer("Свободных окошек пока нет 😔", show_alert=True)
+            return
+        rows = [[InlineKeyboardButton(text=day_label(d), callback_data=f"mv:d:{bid}:{d}")
+                 for d in days[i:i + 2]] for i in range(0, len(days), 2)]
+        rows.append([InlineKeyboardButton(text="← Назад", callback_data=f"my:back:{bid}")])
+        await call.message.edit_text(f"Сейчас: {b['when']}\n\nВыберите новый день:",
+                                     reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    await call.answer()
+
+
+@dp.callback_query(F.data.startswith("mv:"))
+async def on_move(call: CallbackQuery):
+    _, kind, bid, value = call.data.split(":", 3)
+    b = own_booking(call, bid)
+    if not b:
+        await call.answer("Эта запись уже не активна", show_alert=True)
+        return
+    if kind == "d":
+        times = free_starts(value, exclude_id=bid)
+        if not times:
+            await call.answer("В этот день уже всё занято", show_alert=True)
+            return
+        rows = [[InlineKeyboardButton(text=f"{t}–{hm(to_min(t) + PROCEDURE_HOURS * 60)}",
+                                      callback_data=f"mv:t:{bid}:{value}T{t}") for t in times[i:i + 2]]
+                for i in range(0, len(times), 2)]
+        rows.append([InlineKeyboardButton(text="← Другой день", callback_data=f"my:move:{bid}")])
+        await call.message.edit_text(f"{day_label(value)} — выберите время:",
+                                     reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    elif kind == "t":
+        ds, t = value.split("T")
+        if t not in free_starts(ds, exclude_id=bid):
+            await call.answer("Это время только что заняли, выберите другое", show_alert=True)
+            return
+        old_when = b["when"]
+        update_booking(bid, slot=value, when=label(value), status="pending", **reminder_flags(value))
+        b = find_booking(bid)
+        await call.message.edit_text("Готово! Запись перенесена 🤍\n\n" + my_text(b), reply_markup=my_kb(b))
+        await notify_team(booking_text(b, f"🔁 <b>Перенос записи</b>\nБыло: {e(old_when)}"), reply_markup=team_kb(b))
+        await publish_busy()
+    await call.answer()
+
+
+# ---------- бот команды ----------
 def role_of(obj):
     return TEAM.get(obj.from_user.id)
 
@@ -237,9 +491,15 @@ def is_team(obj) -> bool:
 
 
 def help_text(role: str) -> str:
-    text = (f"Ваша роль: {ROLES[role]}\n\nСюда приходят все новые записи 🤍\n\n"
-            "/bookings — ближайшие записи\n"
-            "/free 2026-12-02 12:00 — освободить окошко")
+    text = (f"Ваша роль: {ROLES[role]}\n\nСюда приходят все новые записи 🤍 Каждый день в {DIGEST_HOUR}:00 — сводка.\n\n"
+            "/today — записи на сегодня\n"
+            "/bookings — все ближайшие записи\n"
+            "/schedule — рабочий график\n"
+            "/day 2026-12-28 10:00-18:00 — добавить рабочий день\n"
+            "/dayoff 2026-12-28 — сделать день выходным\n"
+            "/block 2026-12-12 14:00 — закрыть окошко\n"
+            "/unblock 2026-12-12 14:00 — открыть окошко\n"
+            "/free 2026-12-12 14:00 — удалить запись")
     if role == "admin":
         text += "\n/team — команда: роли и доступ"
     return text
@@ -254,6 +514,7 @@ async def user_name(uid: int) -> str:
 
 
 @admin_dp.message(CommandStart())
+@admin_dp.message(Command("help"))
 async def admin_start(message: Message):
     u = message.from_user
     if not TEAM:  # самый первый человек становится админом
@@ -274,15 +535,14 @@ async def on_want(call: CallbackQuery):
     role = call.data.split(":")[1]
     u = call.from_user
     who = f"@{u.username}" if u.username else u.full_name
-    await call.message.edit_text(f"Вы выбрали: {ROLES[role]}\nЗапрос отправлен админу студии — как только его одобрят, сюда начнут приходить записи.")
+    await call.message.edit_text(f"Вы выбрали: {ROLES[role]}\nЗапрос отправлен админу студии — "
+                                 "как только его одобрят, сюда начнут приходить записи.")
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="✅ Разрешить", callback_data=f"ok:{u.id}:{role}"),
         InlineKeyboardButton(text="✖️ Нет", callback_data=f"no:{u.id}"),
     ]])
-    await notify_master(
-        f"🔑 {html.escape(who)} ({html.escape(u.full_name)}) хочет в команду как <b>{ROLES[role]}</b>.",
-        roles=("admin",), reply_markup=kb,
-    )
+    await notify_team(f"🔑 {e(who)} ({e(u.full_name)}) хочет в команду как <b>{ROLES[role]}</b>.",
+                      roles=("admin",), reply_markup=kb)
     await call.answer()
 
 
@@ -310,7 +570,7 @@ async def team_view():
     rows, lines = [], []
     for uid, role in sorted(TEAM.items(), key=lambda x: x[1]):
         name = await user_name(uid)
-        lines.append(f"{ROLES[role]} — {html.escape(name)}")
+        lines.append(f"{ROLES[role]} — {e(name)}")
         other = "master" if role == "admin" else "admin"
         rows.append([
             InlineKeyboardButton(text=f"{name}: сделать {ROLES[other]}", callback_data=f"role:{uid}:{other}"),
@@ -342,10 +602,83 @@ async def on_team_edit(call: CallbackQuery):
     if "admin" not in new_team.values():
         await call.answer("В команде должен остаться хотя бы один админ", show_alert=True)
         return
-    TEAM.clear(); TEAM.update(new_team); save_team()
+    TEAM.clear()
+    TEAM.update(new_team)
+    save_team()
     text, kb = await team_view()
     await call.message.edit_text(text, reply_markup=kb)
     await call.answer("Готово ✅")
+
+
+# --- подтверждение / отклонение / отмена записей командой ---
+@admin_dp.callback_query(F.data.startswith("tm:"))
+async def on_team_booking(call: CallbackQuery):
+    if not is_team(call):
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    _, action, bid = call.data.split(":", 2)
+    b = find_booking(bid)
+    if not b:
+        await call.message.edit_reply_markup(reply_markup=None)
+        await call.answer("Эта запись уже отменена или перенесена", show_alert=True)
+        return
+    if action == "ok":
+        if b.get("status") != "confirmed":
+            update_booking(bid, status="confirmed")
+            b = find_booking(bid)
+            await tell_client(b["user_id"], f"✅ Мастер подтвердил вашу запись!\n\n{my_text(b)}\n\nЖдём вас 🤍",
+                              reply_markup=my_kb(b))
+        await call.message.edit_text(booking_text(b, "🆕 <b>Запись</b>"), parse_mode="HTML", reply_markup=team_kb(b))
+        await call.answer("Подтверждено ✅")
+        return
+    if action in ("no", "cancel"):
+        word = "Отклонить" if action == "no" else "Отменить"
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text=f"Да, {word.lower()}", callback_data=f"tm:{action}ok:{bid}"),
+            InlineKeyboardButton(text="Назад", callback_data=f"tm:back:{bid}"),
+        ]])
+        await call.message.edit_reply_markup(reply_markup=kb)
+        await call.answer(f"{word} запись? Клиент получит сообщение.")
+        return
+    if action == "back":
+        await call.message.edit_reply_markup(reply_markup=team_kb(b))
+        await call.answer()
+        return
+    if action in ("nook", "cancelok"):
+        remove_booking(bid)
+        title = "❌ <b>Запись отклонена</b>" if action == "nook" else "❌ <b>Запись отменена</b>"
+        await call.message.edit_text(booking_text(b, title).replace("Статус:", "Был статус:"), parse_mode="HTML")
+        await tell_client(
+            b["user_id"],
+            f"😔 К сожалению, мастер не сможет принять вас {b['when']}.\n\n"
+            "Пожалуйста, выберите другое время в приложении — будем рады вас видеть 🤍",
+            reply_markup=app_keyboard(),
+        )
+        await publish_busy()
+        await call.answer("Готово")
+
+
+def bookings_text(items: list, title: str) -> str:
+    if not items:
+        return title + "\n\nЗаписей нет."
+    parts = []
+    for b in items:
+        st = "✅" if b.get("status") == "confirmed" else "⏳"
+        parts.append(f"{st} <b>{e(b['when'])}</b>\n👤 {client_line(b)}\n" +
+                     "\n".join(e(i) for i in b.get("items", []) if not i.startswith("Атмосфера")))
+    return title + "\n\n" + "\n\n".join(parts) + "\n\n✅ подтверждена · ⏳ ждёт подтверждения"
+
+
+def today_items() -> list:
+    today = datetime.now().strftime("%Y-%m-%d")
+    return [b for b in load_bookings() if b["slot"].startswith(today)]
+
+
+@admin_dp.message(Command("today"))
+async def cmd_today(message: Message):
+    if is_team(message):
+        await message.answer(bookings_text(sorted(today_items(), key=lambda b: b["slot"]), "📋 <b>Записи на сегодня</b>"),
+                             parse_mode="HTML")
 
 
 @admin_dp.message(Command("bookings"))
@@ -353,36 +686,201 @@ async def list_bookings(message: Message):
     if not is_team(message):
         return
     items = upcoming()
-    if not items:
-        await message.answer("Ближайших записей нет.")
-        return
-    text = "\n\n".join(f"🗓 {b['when']}\n{b['who']}\n" + "\n".join(b["items"]) for b in items)
-    await message.answer("Ближайшие записи:\n\n" + text)
+    await message.answer(bookings_text(items, "📋 <b>Ближайшие записи</b>"), parse_mode="HTML")
+    for b in items:
+        if b.get("status") != "confirmed":
+            await message.answer(booking_text(b, "⏳ <b>Ждёт подтверждения</b>"), parse_mode="HTML",
+                                 reply_markup=team_kb(b))
+
+
+def arg_slot(text: str):
+    """«2026-12-12 14:00» → «2026-12-12T14:00» (или None)."""
+    parts = (text or "").split()[1:]
+    slot = "T".join(parts[:2]) if len(parts) >= 2 else (parts[0] if parts else "")
+    try:
+        parse_slot(slot)
+        return slot
+    except ValueError:
+        return None
 
 
 @admin_dp.message(Command("free"))
 async def free_slot(message: Message):
     if not is_team(message):
         return
-    parts = (message.text or "").split()[1:]
-    slot = "T".join(parts) if len(parts) == 2 else (parts[0] if parts else "")
-    bookings = load_bookings()
-    left = [b for b in bookings if b["slot"] != slot]
-    if len(left) == len(bookings):
-        await message.answer("Не нашёл такую запись. Пример: /free 2026-12-02 12:00")
+    slot = arg_slot(message.text)
+    b = next((x for x in load_bookings() if x["slot"] == slot), None)
+    if not b:
+        await message.answer("Не нашёл запись в это время. Пример: /free 2026-12-12 14:00")
         return
-    save_bookings(left)
+    remove_booking(b["id"])
     await publish_busy()
-    await message.answer(f"Окошко {slot.replace('T', ' ')} снова свободно ✅")
+    await message.answer(f"Запись {b['when']} удалена, окошко снова свободно ✅\n"
+                         "Клиенту ничего не отправлено — при необходимости напишите ему сами.")
+
+
+# --- график ---
+@admin_dp.message(Command("schedule"))
+async def show_schedule(message: Message):
+    if not is_team(message):
+        return
+    s = load_schedule()
+    today = datetime.now().strftime("%Y-%m-%d")
+    days = [d for d in sorted(s["days"]) if d >= today]
+    if not days:
+        await message.answer("Рабочих дней в графике нет. Добавьте: /day 2026-12-28 10:00-18:00")
+        return
+    lines = []
+    for d in days:
+        starts = day_starts(d)
+        free = free_starts(d)
+        lines.append(f"• {day_label(d)}: {s['days'][d][0]}–{s['days'][d][1]} · свободно {len(free)} из {len(starts)}")
+    blocked = [x for x in s["blocked"] if x >= today]
+    text = "🗓 <b>Рабочий график</b>\n\n" + "\n".join(lines)
+    if blocked:
+        text += "\n\n🔒 Закрытые окошки:\n" + "\n".join(f"• {label(x)}" for x in sorted(blocked))
+    text += "\n\nИзменить: /day 2026-12-28 10:00-18:00 · /dayoff 2026-12-28"
+    await message.answer(text, parse_mode="HTML")
+
+
+@admin_dp.message(Command("day"))
+async def cmd_day(message: Message):
+    if not is_team(message):
+        return
+    parts = (message.text or "").split()
+    try:
+        ds = parts[1]
+        datetime.strptime(ds, "%Y-%m-%d")
+        a, b = parts[2].split("-")
+        to_min(a), to_min(b)
+        if to_min(b) - to_min(a) < PROCEDURE_HOURS * 60:
+            raise ValueError
+    except (IndexError, ValueError):
+        await message.answer("Пример: /day 2026-12-28 10:00-18:00 (рабочий день минимум на одну процедуру)")
+        return
+    s = load_schedule()
+    s["days"][ds] = [a, b]
+    write_json(SCHEDULE_PATH, s)
+    await publish_busy()
+    await message.answer(f"✅ {day_label(ds)}: работаем {a}–{b}. Окошки: {', '.join(day_starts(ds))}")
+
+
+@admin_dp.message(Command("dayoff"))
+async def cmd_dayoff(message: Message):
+    if not is_team(message):
+        return
+    parts = (message.text or "").split()
+    s = load_schedule()
+    if len(parts) < 2 or parts[1] not in s["days"]:
+        await message.answer("Такого рабочего дня нет в графике. Пример: /dayoff 2026-12-28 (см. /schedule)")
+        return
+    ds = parts[1]
+    del s["days"][ds]
+    write_json(SCHEDULE_PATH, s)
+    await publish_busy()
+    left = [b for b in load_bookings() if b["slot"].startswith(ds)]
+    text = f"✅ {day_label(ds)} теперь выходной — клиенты не смогут на него записаться."
+    if left:
+        text += ("\n\n⚠️ На этот день уже есть записи, они НЕ отменены:\n" +
+                 "\n".join(f"• {x['when']} — {x['who']}" for x in left) +
+                 "\nОтмените их кнопкой в уведомлении или через /bookings.")
+    await message.answer(text)
+
+
+@admin_dp.message(Command("block"))
+@admin_dp.message(Command("unblock"))
+async def cmd_block(message: Message):
+    if not is_team(message):
+        return
+    unblock = (message.text or "").startswith("/unblock")
+    slot = arg_slot(message.text)
+    if not slot:
+        await message.answer("Пример: /block 2026-12-12 14:00")
+        return
+    s = load_schedule()
+    if unblock:
+        if slot not in s["blocked"]:
+            await message.answer("Это окошко не было закрыто.")
+            return
+        s["blocked"].remove(slot)
+        msg = f"🔓 Окошко {label(slot)} снова открыто для записи."
+    else:
+        ds, t = slot.split("T")
+        if t not in day_starts(ds):
+            await message.answer(f"В графике нет окошка {slot.replace('T', ' ')}. Посмотреть: /schedule")
+            return
+        if any(b["slot"] == slot for b in load_bookings()):
+            await message.answer("На это время уже есть запись клиента. Чтобы её отменить — кнопка в уведомлении или /free.")
+            return
+        if slot not in s["blocked"]:
+            s["blocked"].append(slot)
+        msg = f"🔒 Окошко {label(slot)} закрыто — клиенты его не увидят."
+    write_json(SCHEDULE_PATH, s)
+    await publish_busy()
+    await message.answer(msg)
+
+
+# ---------- фоновые задачи: напоминания и утренняя сводка ----------
+async def reminders_tick():
+    now = datetime.now()
+    items, changed = load_bookings(), False
+    for b in items:
+        left = parse_slot(b["slot"]) - now
+        if left <= timedelta(0):
+            continue
+        if not b.get("r24") and left <= timedelta(hours=24):
+            await tell_client(b["user_id"], f"🔔 Напоминаем: завтра у вас запись в WWP 💅\n\n{my_text(b)}",
+                              reply_markup=my_kb(b))
+            b["r24"] = changed = True
+        if not b.get("r2") and left <= timedelta(hours=2):
+            await tell_client(b["user_id"], f"🔔 Через 2 часа ждём вас в WWP 💅\n{b['when']}\n\nДо встречи 🤍")
+            b["r2"] = changed = True
+    if changed:
+        save_bookings(items)
+
+    state = read_json(STATE_PATH, {})
+    today = now.strftime("%Y-%m-%d")
+    if now.hour >= DIGEST_HOUR and state.get("digest") != today:
+        state["digest"] = today
+        write_json(STATE_PATH, state)
+        items = sorted(today_items(), key=lambda b: b["slot"])
+        title = f"☀️ <b>Доброе утро! Сегодня {day_label(today)}</b>"
+        await notify_team(bookings_text(items, title))
+
+
+async def background():
+    while True:
+        try:
+            await reminders_tick()
+        except Exception as ex:  # noqa: BLE001
+            logging.warning("Фоновая задача: %s", ex)
+        await asyncio.sleep(60)
+
+
+def migrate_old_bookings():
+    """Записи из прошлых версий бота получают номер и статус «подтверждена»."""
+    items, changed = load_bookings(), False
+    for b in items:
+        if "id" not in b:
+            b.update({"id": uuid.uuid4().hex[:8], "status": "confirmed", **reminder_flags(b["slot"])})
+            changed = True
+    if changed:
+        save_bookings(items)
 
 
 async def main():
+    load_schedule()
+    migrate_old_bookings()
     await bot.set_chat_menu_button(menu_button=MenuButtonDefault())
     await publish_busy()
     if not TEAM:
         print("👉 Откройте @wwpnails_admin_bot и нажмите «Старт» — первый человек станет админом.")
     print("Боты WWP запущены! Не закрывайте это окно. Остановить: Ctrl+C")
-    await asyncio.gather(dp.start_polling(bot, handle_signals=False), admin_dp.start_polling(admin_bot, handle_signals=False))
+    await asyncio.gather(
+        dp.start_polling(bot, handle_signals=False),
+        admin_dp.start_polling(admin_bot, handle_signals=False),
+        background(),
+    )
 
 
 if __name__ == "__main__":
