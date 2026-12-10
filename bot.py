@@ -492,6 +492,13 @@ def is_team(obj) -> bool:
 
 def help_text(role: str) -> str:
     text = (f"Ваша роль: {ROLES[role]}\n\nСюда приходят все новые записи 🤍 Каждый день в {DIGEST_HOUR}:00 — сводка.\n\n"
+            "Пользуйтесь кнопками внизу 👇\n"
+            f"{BTN_TODAY} — записи на сегодня\n"
+            f"{BTN_ALL} — все записи (подтвердить / отменить)\n"
+            f"{BTN_SCHED} — рабочие дни и окошки: закрыть, открыть, сделать выходным\n"
+            f"{BTN_ADD} — добавить рабочий день\n"
+            + (f"{BTN_TEAM} — роли и доступ\n" if role == "admin" else "") +
+            "\nТо же самое командами:\n"
             "/today — записи на сегодня\n"
             "/bookings — все ближайшие записи\n"
             "/schedule — рабочий график\n"
@@ -503,6 +510,18 @@ def help_text(role: str) -> str:
     if role == "admin":
         text += "\n/team — команда: роли и доступ"
     return text
+
+
+BTN_TODAY, BTN_ALL, BTN_SCHED, BTN_ADD, BTN_TEAM = "📋 Сегодня", "🗓 Все записи", "⚙️ График", "➕ Рабочий день", "👥 Команда"
+HOUR_PRESETS = [("10:00", "20:00"), ("12:00", "20:00"), ("10:00", "18:00"), ("16:00", "21:00")]
+
+
+def team_menu(role: str) -> ReplyKeyboardMarkup:
+    rows = [[KeyboardButton(text=BTN_TODAY), KeyboardButton(text=BTN_ALL)],
+            [KeyboardButton(text=BTN_SCHED), KeyboardButton(text=BTN_ADD)]]
+    if role == "admin":
+        rows.append([KeyboardButton(text=BTN_TEAM)])
+    return ReplyKeyboardMarkup(keyboard=rows, resize_keyboard=True)
 
 
 async def user_name(uid: int) -> str:
@@ -521,7 +540,7 @@ async def admin_start(message: Message):
         TEAM[u.id] = "admin"
         save_team()
     if is_team(message):
-        await message.answer(help_text(role_of(message)))
+        await message.answer(help_text(role_of(message)), reply_markup=team_menu(role_of(message)))
         return
     kb = InlineKeyboardMarkup(inline_keyboard=[[
         InlineKeyboardButton(text="💅 Я мастер", callback_data="want:master"),
@@ -558,7 +577,8 @@ async def on_access(call: CallbackQuery):
         save_team()
         await call.message.edit_text(call.message.text + f"\n\n✅ Добавлен как {ROLES[parts[2]]}")
         try:
-            await admin_bot.send_message(uid, "Доступ одобрен ✅\n\n" + help_text(parts[2]))
+            await admin_bot.send_message(uid, "Доступ одобрен ✅\n\n" + help_text(parts[2]),
+                                         reply_markup=team_menu(parts[2]))
         except Exception:  # noqa: BLE001
             pass
     else:
@@ -608,6 +628,166 @@ async def on_team_edit(call: CallbackQuery):
     text, kb = await team_view()
     await call.message.edit_text(text, reply_markup=kb)
     await call.answer("Готово ✅")
+
+
+# --- меню кнопками ---
+async def send_bookings(message: Message, items: list, title: str):
+    if not items:
+        await message.answer(f"{title}\n\nЗаписей нет.", parse_mode="HTML")
+        return
+    await message.answer(f"{title}: {len(items)}", parse_mode="HTML")
+    for b in items:
+        await message.answer(booking_text(b, "📌 <b>Запись</b>"), parse_mode="HTML", reply_markup=team_kb(b))
+
+
+@admin_dp.message(F.text == BTN_TODAY)
+async def btn_today(message: Message):
+    if is_team(message):
+        await send_bookings(message, sorted(today_items(), key=lambda b: b["slot"]), "📋 <b>Записи на сегодня</b>")
+
+
+@admin_dp.message(F.text == BTN_ALL)
+async def btn_all(message: Message):
+    if is_team(message):
+        await send_bookings(message, upcoming(), "🗓 <b>Все ближайшие записи</b>")
+
+
+@admin_dp.message(F.text == BTN_TEAM)
+async def btn_team(message: Message):
+    await show_team(message)
+
+
+def schedule_view():
+    s = load_schedule()
+    today = datetime.now().strftime("%Y-%m-%d")
+    days = [d for d in sorted(s["days"]) if d >= today]
+    if not days:
+        return "🗓 Рабочих дней нет. Нажмите «➕ Рабочий день», чтобы добавить.", None
+    rows = [[InlineKeyboardButton(
+        text=f"{day_label(d)} · {s['days'][d][0]}–{s['days'][d][1]} · свободно {len(free_starts(d))}/{len(day_starts(d))}",
+        callback_data=f"sc:d:{d}")] for d in days]
+    return "🗓 <b>Рабочие дни</b>\nНажмите на день, чтобы закрыть или открыть окошки:", InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+def day_view(ds: str):
+    s = load_schedule()
+    h = s["days"].get(ds)
+    if not h:
+        return f"{day_label(ds)} — выходной.", InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="← К графику", callback_data="sc:back")]])
+    booked = {b["slot"]: b for b in load_bookings()}
+    buttons = []
+    for t in day_starts(ds):
+        slot = f"{ds}T{t}"
+        end = hm(to_min(t) + PROCEDURE_HOURS * 60)
+        if slot in booked:
+            mark = "👤"
+        elif slot in s["blocked"]:
+            mark = "🔒"
+        else:
+            mark = "🟢"
+        buttons.append(InlineKeyboardButton(text=f"{mark} {t}–{end}", callback_data=f"sc:t:{slot}"))
+    rows = [buttons[i:i + 2] for i in range(0, len(buttons), 2)]
+    rows.append([InlineKeyboardButton(text="🚫 Сделать выходным", callback_data=f"sc:off:{ds}"),
+                 InlineKeyboardButton(text="← К графику", callback_data="sc:back")])
+    text = (f"<b>{day_label(ds)}</b> · работаем {h[0]}–{h[1]}\n\n"
+            "🟢 свободно — нажмите, чтобы закрыть\n🔒 закрыто — нажмите, чтобы открыть\n👤 запись клиента — нажмите, чтобы открыть её")
+    return text, InlineKeyboardMarkup(inline_keyboard=rows)
+
+
+@admin_dp.message(F.text == BTN_SCHED)
+async def btn_schedule(message: Message):
+    if is_team(message):
+        text, kb = schedule_view()
+        await message.answer(text, parse_mode="HTML", reply_markup=kb)
+
+
+@admin_dp.callback_query(F.data.startswith("sc:"))
+async def on_schedule(call: CallbackQuery):
+    if not is_team(call):
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    _, action, *rest = call.data.split(":", 2)
+    value = rest[0] if rest else ""
+    if action == "back":
+        text, kb = schedule_view()
+        await call.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    elif action == "d":
+        text, kb = day_view(value)
+        await call.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+    elif action == "t":
+        slot, s = value, load_schedule()
+        b = next((x for x in load_bookings() if x["slot"] == slot), None)
+        if b:
+            await call.message.answer(booking_text(b, "📌 <b>Запись</b>"), parse_mode="HTML", reply_markup=team_kb(b))
+            await call.answer()
+            return
+        if slot in s["blocked"]:
+            s["blocked"].remove(slot)
+            note = "Окошко открыто 🔓"
+        else:
+            s["blocked"].append(slot)
+            note = "Окошко закрыто 🔒"
+        write_json(SCHEDULE_PATH, s)
+        await publish_busy()
+        text, kb = day_view(slot[:10])
+        await call.message.edit_text(text, parse_mode="HTML", reply_markup=kb)
+        await call.answer(note)
+        return
+    elif action == "off":
+        has = [b for b in load_bookings() if b["slot"].startswith(value)]
+        warn = f"\n\n⚠️ На этот день есть записи ({len(has)}) — они НЕ отменятся сами." if has else ""
+        kb = InlineKeyboardMarkup(inline_keyboard=[[
+            InlineKeyboardButton(text="Да, выходной", callback_data=f"sc:offok:{value}"),
+            InlineKeyboardButton(text="Нет", callback_data=f"sc:d:{value}")]])
+        await call.message.edit_text(f"Сделать {day_label(value)} выходным?{warn}", reply_markup=kb)
+    elif action == "offok":
+        s = load_schedule()
+        s["days"].pop(value, None)
+        write_json(SCHEDULE_PATH, s)
+        await publish_busy()
+        text, kb = schedule_view()
+        await call.message.edit_text(f"✅ {day_label(value)} теперь выходной.\n\n" + text, parse_mode="HTML", reply_markup=kb)
+    await call.answer()
+
+
+@admin_dp.message(F.text == BTN_ADD)
+async def btn_add_day(message: Message):
+    if not is_team(message):
+        return
+    have = load_schedule()["days"]
+    start = datetime.now()
+    days = [(start + timedelta(days=i)).strftime("%Y-%m-%d") for i in range(45)]
+    days = [d for d in days if d not in have][:30]
+    buttons = [InlineKeyboardButton(text=day_label(d), callback_data=f"ad:d:{d}") for d in days]
+    rows = [buttons[i:i + 3] for i in range(0, len(buttons), 3)]
+    await message.answer("Какой день сделать рабочим?", reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+
+
+@admin_dp.callback_query(F.data.startswith("ad:"))
+async def on_add_day(call: CallbackQuery):
+    if not is_team(call):
+        await call.answer("Нет доступа", show_alert=True)
+        return
+    parts = call.data.split(":")
+    ds = parts[2]
+    if parts[1] == "d":
+        rows = [[InlineKeyboardButton(text=f"{a}–{b}", callback_data=f"ad:h:{ds}:{a.replace(':', '')}{b.replace(':', '')}")
+                 for a, b in HOUR_PRESETS[i:i + 2]] for i in range(0, len(HOUR_PRESETS), 2)]
+        await call.message.edit_text(f"{day_label(ds)} — какие часы работы?\n"
+                                     f"(другие часы можно задать командой /day {ds} 11:00-19:00)",
+                                     reply_markup=InlineKeyboardMarkup(inline_keyboard=rows))
+    else:
+        code = parts[3]
+        a, b = f"{code[:2]}:{code[2:4]}", f"{code[4:6]}:{code[6:8]}"
+        s = load_schedule()
+        s["days"][ds] = [a, b]
+        write_json(SCHEDULE_PATH, s)
+        await publish_busy()
+        text, kb = day_view(ds)
+        await call.message.edit_text("✅ Рабочий день добавлен, клиенты уже могут записаться.\n\n" + text,
+                                     parse_mode="HTML", reply_markup=kb)
+    await call.answer()
 
 
 # --- подтверждение / отклонение / отмена записей командой ---
@@ -677,20 +857,14 @@ def today_items() -> list:
 @admin_dp.message(Command("today"))
 async def cmd_today(message: Message):
     if is_team(message):
-        await message.answer(bookings_text(sorted(today_items(), key=lambda b: b["slot"]), "📋 <b>Записи на сегодня</b>"),
-                             parse_mode="HTML")
+        await send_bookings(message, sorted(today_items(), key=lambda b: b["slot"]), "📋 <b>Записи на сегодня</b>")
 
 
 @admin_dp.message(Command("bookings"))
 async def list_bookings(message: Message):
     if not is_team(message):
         return
-    items = upcoming()
-    await message.answer(bookings_text(items, "📋 <b>Ближайшие записи</b>"), parse_mode="HTML")
-    for b in items:
-        if b.get("status") != "confirmed":
-            await message.answer(booking_text(b, "⏳ <b>Ждёт подтверждения</b>"), parse_mode="HTML",
-                                 reply_markup=team_kb(b))
+    await send_bookings(message, upcoming(), "🗓 <b>Все ближайшие записи</b>")
 
 
 def arg_slot(text: str):
