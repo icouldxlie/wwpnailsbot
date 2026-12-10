@@ -8,8 +8,16 @@ timedatectl set-timezone Asia/Tashkent || true
 
 echo "==> Устанавливаю Python"
 export DEBIAN_FRONTEND=noninteractive
-apt-get -o DPkg::Lock::Timeout=600 update -y -q
-apt-get -o DPkg::Lock::Timeout=600 install -y -q python3-venv curl
+apt_install() {
+  apt-get -o DPkg::Lock::Timeout=600 -o Acquire::http::Timeout=20 update -y -q &&
+  apt-get -o DPkg::Lock::Timeout=600 -o Acquire::http::Timeout=20 install -y -q python3-venv curl
+}
+if ! apt_install; then
+  echo "==> Зеркало Timeweb недоступно, переключаюсь на официальное зеркало Ubuntu"
+  sed -i 's#http://mirror.timeweb.ru/ubuntu#http://archive.ubuntu.com/ubuntu#g' \
+    /etc/apt/sources.list.d/*.sources /etc/apt/sources.list 2>/dev/null || true
+  apt_install
+fi
 
 echo "==> Скачиваю бота"
 curl -fsSL https://raw.githubusercontent.com/icouldxlie/wwpnailsbot/main/bot.py -o bot.py
